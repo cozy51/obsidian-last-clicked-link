@@ -366,8 +366,13 @@ module.exports = class LastClickedLink extends Plugin {
     this.app.workspace.onLayoutReady(() => {
       if (this.unloaded) return;
       for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
-        if (leaf.view instanceof MarkdownView && leaf.view.getMode() === "preview") {
-          leaf.view.previewMode.rerender(true);
+        if (!(leaf.view instanceof MarkdownView) || leaf.view.getMode() !== "preview") continue;
+        const preview = leaf.view.previewMode;
+        // An already rendered note may predate registration of the post processor.
+        // Let views that are still opening complete their initial render normally.
+        if (preview.containerEl.querySelector(READING_LINK)
+          && ![...this.sections].some((section) => preview.containerEl.contains(section.containerEl))) {
+          preview.rerender(true);
         }
       }
       this.refresh();
