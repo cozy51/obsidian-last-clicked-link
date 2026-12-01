@@ -1,0 +1,13 @@
+.markdown-preview-view a.last-clicked-link-highlight,
+.markdown-source-view.is-live-preview .last-clicked-link-highlight {
+  background-color: var(--last-clicked-link-color, #ffeb3b);
+  color: var(--last-clicked-link-text, #000000);
+  border-radius: 0.2em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.markdown-source-view.is-live-preview .last-clicked-link-highlight :is(.cm-underline, a),
+.markdown-source-view.is-live-preview :is(.cm-hmd-internal-link, .cm-link) .last-clicked-link-highlight {
+  color: var(--last-clicked-link-text, #000000);
+}
