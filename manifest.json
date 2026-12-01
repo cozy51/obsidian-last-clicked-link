@@ -1,0 +1,9 @@
+{
+  "id": "last-clicked-link",
+  "name": "Last Clicked Link",
+  "version": "1.0.0",
+  "minAppVersion": "1.5.0",
+  "description": "Highlights the most recently clicked internal link in each note.",
+  "author": "Last Clicked Link contributors",
+  "isDesktopOnly": false
+}
