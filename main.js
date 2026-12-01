@@ -15,10 +15,17 @@ const { Decoration, ViewPlugin } = require("@codemirror/view");
 
 const DEFAULT_COLOR = "#ffeb3b";
 const HIGHLIGHT = "last-clicked-link-highlight";
-const READING_LINK = "a.internal-link[data-href], a.internal-link[href]";
-const EDITOR_LINK = ".cm-hmd-internal-link, .cm-link, .cm-url, a.internal-link";
+const READING_LINK = "a.internal-link[data-href], a.internal-link[href], a.external-link[href]";
+const EDITOR_LINK = ".cm-hmd-internal-link, .cm-link, .cm-url, .cm-autolink, " + READING_LINK;
 const LIVE_TABLE = ".cm-table-widget table";
 const REFRESH = StateEffect.define();
+const WEB_TOKENS = new RegExp([
+  /(?<literal>\x60+)(?!\x60).*?\k<literal>(?!\x60)/,
+  /!?\[\[[^\]\n]*\]\]/,
+  /(?<image>!)?\[(?:\\.|[^\[\]\\]|\[[^\[\]]*\])*\]\(\s*(?:<(?<angled>https?:\/\/[^<>\s]+)>|(?<destination>https?:\/\/(?:\\.|[^\s()<>\\]|\([^()\s<>]*\))+))(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)/,
+  /<(?<autolink>https?:\/\/[^<>\s]+)>/,
+  /(?<bare>https?:\/\/[^\s<>\x60"|\[\]]+)/,
+].map((pattern) => pattern.source).join("|"), "gi");
 
 function discardHighlight(element) {
   element.classList.remove(HIGHLIGHT);
@@ -50,19 +57,28 @@ function activatedLink(event) {
     || (event.type === "auxclick" && event.button === 1);
 }
 
-function targetKey(target) {
+function targetKey(target, web = false) {
   const unescaped = target.trim().replace(/\\([|()[\]])/g, "$1");
+  if (web) {
+    try {
+      const url = new URL(unescaped.replace(/&amp;/gi, "&"));
+      return url.protocol === "http:" || url.protocol === "https:" ? "web:" + url.href : null;
+    } catch {
+      return null;
+    }
+  }
   try {
-    return decodeURIComponent(unescaped).normalize("NFC");
+    return "internal:" + decodeURIComponent(unescaped).normalize("NFC");
   } catch {
-    return unescaped.normalize("NFC");
+    return "internal:" + unescaped.normalize("NFC");
   }
 }
 
 function groupByTarget(items, getTarget) {
   const groups = new Map();
   for (const item of items) {
-    const target = targetKey(getTarget(item));
+    const target = getTarget(item);
+    if (target === null) continue;
     const group = groups.get(target);
     if (group) group.push(item);
     else groups.set(target, [item]);
@@ -70,21 +86,69 @@ function groupByTarget(items, getTarget) {
   return groups;
 }
 
-function linkIndex(cache) {
+function trimBareUrl(url) {
+  const opens = (url.match(/\(/g) ?? []).length;
+  let extra = (url.match(/\)/g) ?? []).length - opens;
+  url = url.replace(/[.,;:!?]+$/, "");
+  while (extra > 0 && url.endsWith(")")) {
+    url = url.slice(0, -1).replace(/[.,;:!?]+$/, "");
+    extra--;
+  }
+  return url;
+}
+
+function webReferences(text, sections) {
+  if (!/https?:\/\//i.test(text)) return [];
+  const links = [];
+  const excluded = new Set();
+  for (const { type, position } of sections) {
+    if (type !== "code" && type !== "yaml") continue;
+    for (let line = position.start.line; line <= position.end.line; line++) excluded.add(line);
+  }
+  // Preserve character positions while hiding comment contents.
+  const visible = text.replace(/<!--[\s\S]*?-->|%%[\s\S]*?%%/g,
+    (comment) => comment.replace(/[^\r\n]/g, " "));
+  const lines = visible.split(/\r?\n/);
+  for (const [line, content] of lines.entries()) {
+    if (!excluded.has(line)) {
+      for (const match of content.matchAll(WEB_TOKENS)) {
+        const { image, angled, destination, autolink, bare } = match.groups;
+        const url = angled ?? destination ?? autolink ?? (bare && trimBareUrl(bare));
+        const start = match.index;
+        if (!url || image || (start > 0 && content[start - 1] === "\\")
+          || (bare && /[=\w"'\/]/.test(content[start - 1] ?? ""))) continue;
+        if (!targetKey(url, true)) continue;
+        const original = bare ? url : match[0];
+        const end = start + original.length;
+        links.push({ link: url, original, web: true, position: {
+          start: { line, col: start },
+          end: { line, col: end },
+        } });
+      }
+    }
+  }
+  return links;
+}
+
+function linkIndex(cache, text) {
   const ordinals = new Map();
-  const ordered = [...(cache.links ?? [])].sort(
-    (first, second) => first.position.start.offset - second.position.start.offset,
+  const sections = cache.sections ?? [];
+  const ordered = [...(cache.links ?? []), ...webReferences(text, sections)].sort(
+    (first, second) => first.position.start.line - second.position.start.line
+      || first.position.start.col - second.position.start.col,
   );
   const byKey = new Map();
   const links = ordered.map((reference) => {
     const ordinal = ordinals.get(reference.original) ?? 0;
     ordinals.set(reference.original, ordinal + 1);
-    const key = JSON.stringify([reference.original, ordinal]);
+    const key = JSON.stringify(reference.web
+      ? ["web", reference.original, ordinal]
+      : [reference.original, ordinal]);
     const link = { key, reference };
     byKey.set(key, link);
     return link;
   });
-  const tables = (cache.sections ?? []).filter((section) => section.type === "table");
+  const tables = sections.filter((section) => section.type === "table");
   return { links, byKey, tables };
 }
 
@@ -96,9 +160,13 @@ function renderedLinkPairs(element, index, lineStart, lineEnd) {
     const line = reference.position.start.line;
     return line >= lineStart && line <= lineEnd;
   });
-  const references = groupByTarget(inSection, ({ reference }) => reference.link);
+  const references = groupByTarget(inSection,
+    ({ reference }) => targetKey(reference.link, reference.web));
   const rendered = groupByTarget(
-    anchors, (anchor) => anchor.getAttribute("data-href") || anchor.getAttribute("href"),
+    anchors, (anchor) => targetKey(
+      anchor.getAttribute("data-href") || anchor.getAttribute("href"),
+      anchor.classList.contains("external-link"),
+    ),
   );
   const pairs = [];
   for (const [target, group] of rendered) {
@@ -152,10 +220,11 @@ class ReadingSection extends MarkdownRenderChild {
     this.highlighted = null;
   }
 
-  pairs(index) {
+  pairs() {
     const section = this.context.getSectionInfo(this.containerEl);
     return section
-      ? renderedLinkPairs(this.containerEl, index, section.lineStart, section.lineEnd)
+      ? renderedLinkPairs(this.containerEl, this.plugin.indexFor(this.path, section.text),
+        section.lineStart, section.lineEnd)
       : [];
   }
 
@@ -163,18 +232,15 @@ class ReadingSection extends MarkdownRenderChild {
     if (!activatedLink(event)) return;
     const anchor = event.target?.closest?.(READING_LINK);
     if (!anchor || !this.containerEl.contains(anchor)) return;
-    const index = this.plugin.indexFor(this.path);
-    if (!index) return;
-    const pair = this.pairs(index).find(([element]) => element === anchor);
+    const pair = this.pairs().find(([element]) => element === anchor);
     if (pair) this.plugin.remember(this.path, pair[1]);
   }
 
   refresh() {
     this.clear();
     const key = this.plugin.lastByNote.get(this.path);
-    const index = key ? this.plugin.indexFor(this.path) : null;
-    if (!index?.byKey.has(key)) return;
-    const pair = this.pairs(index).find(([, occurrence]) => occurrence === key);
+    if (!key) return;
+    const pair = this.pairs().find(([, occurrence]) => occurrence === key);
     if (!pair) return;
     this.highlighted = pair[0];
     applyHighlight(this.highlighted, this.plugin.colors);
@@ -213,7 +279,7 @@ class LiveEditor {
   getDecorations() {
     const path = this.filePath();
     const key = this.plugin.lastByNote.get(path);
-    const link = key ? this.plugin.indexFor(path)?.byKey.get(key) : null;
+    const link = key ? this.plugin.indexFor(path, this.view.state.doc).byKey.get(key) : null;
     const range = link ? locate(this.view.state.doc, link.reference) : null;
     if (!range) return Decoration.none;
     const style = Object.entries(this.plugin.colors)
@@ -246,7 +312,7 @@ class LiveEditor {
   refreshTable() {
     const path = this.filePath();
     const key = this.plugin.lastByNote.get(path);
-    const index = key ? this.plugin.indexFor(path) : null;
+    const index = key ? this.plugin.indexFor(path, this.view.state.doc) : null;
     const link = index?.byKey.get(key);
     let next = null;
     if (link) {
@@ -274,8 +340,8 @@ class LiveEditor {
     const path = this.filePath();
     const element = event.target?.closest?.(EDITOR_LINK);
     if (!path || !element || !view.contentDOM.contains(element)) return;
-    const index = this.plugin.indexFor(path);
-    if (!index) return;
+    const { doc } = view.state;
+    const index = this.plugin.indexFor(path, doc);
     const table = element.closest(LIVE_TABLE);
     if (table && element.matches(READING_LINK)) {
       const pair = this.tablePairs(table, index).find(([anchor]) => anchor === element);
@@ -283,7 +349,6 @@ class LiveEditor {
       return;
     }
     const position = view.posAtDOM(element);
-    const { doc } = view.state;
     const line = doc.lineAt(position).number - 1;
     for (const { key, reference } of index.links) {
       if (reference.position.start.line > line) break;
@@ -307,7 +372,7 @@ class LastClickedLinkSettings extends PluginSettingTab {
     this.containerEl.empty();
     new Setting(this.containerEl)
       .setName("ハイライトの背景色")
-      .setDesc("最後にクリックした内部リンクに適用します。")
+      .setDesc("最後にクリックした内部リンクまたは HTTP・HTTPS リンクに適用します。")
       .addColorPicker((picker) =>
         picker.setValue(this.plugin.color).onChange((color) => this.plugin.setColor(color)))
       .addExtraButton((button) => button.setIcon("rotate-ccw").setTooltip("既定の黄色に戻す")
@@ -325,7 +390,7 @@ module.exports = class LastClickedLink extends Plugin {
     this.colors = colorAttributes(this.color);
     this.lastByNote = new Map(Object.entries(data?.lastByNote ?? {})
       .filter(([, key]) => typeof key === "string"));
-    this.indexes = new WeakMap();
+    this.indexes = new Map();
     this.sections = new Set();
     this.editors = new Set();
     this.saveQueue = Promise.resolve();
@@ -339,8 +404,8 @@ module.exports = class LastClickedLink extends Plugin {
         context.addChild(new ReadingSection(element, context, this));
       }
     });
-    this.registerEvent(this.app.metadataCache.on("changed", (file, _data, cache) => {
-      this.indexes.delete(cache);
+    this.registerEvent(this.app.metadataCache.on("changed", (file) => {
+      this.indexes.delete(file.path);
       this.refresh(file.path);
     }));
     this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.refresh()));
@@ -384,11 +449,19 @@ module.exports = class LastClickedLink extends Plugin {
     for (const section of this.sections) section.unload();
   }
 
-  indexFor(path) {
+  indexFor(path, document) {
     const cache = this.app.metadataCache.getCache(path);
-    if (!cache) return null;
-    if (!this.indexes.has(cache)) this.indexes.set(cache, linkIndex(cache));
-    return this.indexes.get(cache);
+    const previous = this.indexes.get(path);
+    if (previous?.cache === cache && previous?.document === document) return previous.index;
+    const text = typeof document === "string" ? document : document.toString();
+    const index = previous?.cache === cache && previous?.text === text
+      ? previous.index
+      : linkIndex(cache ?? {}, text);
+    // Bound the number of note bodies retained for fast redraws.
+    this.indexes.delete(path);
+    this.indexes.set(path, { cache, document, text, index });
+    if (this.indexes.size > 16) this.indexes.delete(this.indexes.keys().next().value);
+    return index;
   }
 
   remember(path, key) {
