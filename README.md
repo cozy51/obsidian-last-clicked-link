@@ -26,6 +26,13 @@ Windows 版 Obsidian 1.15.1 のテスト用保管庫で、同じリンクが複�
 
 macOS、Linux、モバイル、Obsidian の他バージョン、カスタムテーマとの組み合わせは未検証です。
 
-## ソース
+## 開発と改良
 
-`main.js` が読みやすい JavaScript のソースを兼ねています。ビルドや npm パッケージのインストールは不要です。Obsidian 同梱の API と CodeMirror を使用します。
+プラグインの処理は `src/main.js`、見た目は `styles.css` を編集します。ルートの `main.js` は Obsidian が読み込む配布用ファイルです。
+
+1. `src/main.js` を編集します。
+2. Node.js が入った環境で、リポジトリのルートから `node scripts/build.cjs` を実行すると、配布用の `main.js` が更新されます。npm パッケージのインストールは不要です。
+3. ルートの `main.js`、`manifest.json`、`styles.css` を保管庫の `.obsidian/plugins/last-clicked-link/` にコピーし、Obsidian でプラグインをいったんオフにしてからオンに戻して確認します。
+4. GitHub に改良を反映するときは、変更したソースと生成後の `main.js` を一緒にコミットします。
+
+インストール用 ZIP には配布用の `main.js` が入っています。ZIP からインストールするだけなら Node.js は不要です。
